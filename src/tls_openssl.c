@@ -16,6 +16,7 @@
 
 #include <errno.h> /* EINTR */
 #include <string.h>
+#include <time.h> /* clock_gettime */
 
 #ifndef _WIN32
 #include <sys/select.h>
@@ -101,6 +102,15 @@ static int GENERAL_NAME_get0_otherName(const GENERAL_NAME *gen,
 }
 #endif
 
+#ifndef TLS_HANDSHAKE_TIMEOUT
+/** @def TLS_HANDSHAKE_TIMEOUT
+ *  Time to wait (in milliseconds) for the whole TLS handshake to complete.
+ *  tls_start() blocks the event loop, so a server which stalls in the middle
+ *  of the handshake must not hold it forever.
+ */
+#define TLS_HANDSHAKE_TIMEOUT 15000 /* 15 seconds */
+#endif
+
 struct _tls {
     xmpp_ctx_t *ctx;
     sock_t sock;
@@ -116,6 +126,7 @@ enum {
     TLS_TIMEOUT_USEC = 100000,
 };
 
+static uint64_t _tls_time_stamp(void);
 static void _tls_sock_wait(tls_t *tls, int error);
 static const char *_tls_error_str(int error, const char **tbl, size_t tbl_size);
 static void _tls_set_error(tls_t *tls, int error);
@@ -747,14 +758,24 @@ int tls_start(tls_t *tls)
     int error;
     int ret;
     long x509_res;
+    uint64_t start = _tls_time_stamp();
 
     /* Since we're non-blocking, loop the connect call until it
-       succeeds or fails */
+       succeeds, fails or takes too long */
     while (1) {
         ret = SSL_connect(tls->ssl);
         error = ret <= 0 ? SSL_get_error(tls->ssl, ret) : 0;
 
         if (ret == -1 && tls_is_recoverable(error)) {
+            /* the limit is for the whole handshake, it doesn't start over
+               when the peer sends something */
+            if (time_elapsed(start, _tls_time_stamp()) >=
+                TLS_HANDSHAKE_TIMEOUT) {
+                strophe_error(tls->ctx, "tls", "TLS handshake timed out.");
+                /* not a recoverable error: the connection is unusable */
+                error = SSL_ERROR_SYSCALL;
+                break;
+            }
             /* wait for something to happen on the sock before looping back */
             _tls_sock_wait(tls, error);
             continue;
@@ -850,6 +871,19 @@ int tls_clear_pending_write(tls_t *tls)
 {
     UNUSED(tls);
     return 0;
+}
+
+/* Milliseconds for measuring intervals. Unlike time_stamp(), it doesn't follow
+   changes of the system time where a monotonic clock is available. */
+static uint64_t _tls_time_stamp(void)
+{
+#if defined(HAVE_CLOCK_GETTIME) && defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+#endif
+    return time_stamp();
 }
 
 static void _tls_sock_wait(tls_t *tls, int error)

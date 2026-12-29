@@ -403,7 +403,13 @@ int sock_read(sock_t sock, void *buff, size_t len)
 
 int sock_write(sock_t sock, const void *buff, size_t len)
 {
+#ifdef MSG_NOSIGNAL
+    /* the peer may have closed the connection: that is an error to return, not
+       a SIGPIPE for the whole process */
+    return send(sock, buff, len, MSG_NOSIGNAL);
+#else
     return send(sock, buff, len, 0);
+#endif
 }
 
 int sock_is_recoverable(int error)
